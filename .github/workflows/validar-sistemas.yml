@@ -1,0 +1,84 @@
+name: Laboratório público de sistemas
+on: workflow_dispatch
+permissions: {}
+jobs:
+  windows:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Ler a identificação nativa do Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance -ClassName Win32_OperatingSystem
+          $os | Select-Object Caption, Version, BuildNumber, OSArchitecture | Format-List
+          if ($os.Caption -notmatch 'Windows Server 2022' -or -not $os.BuildNumber) {
+            throw 'A imagem não apresentou a edicao e o build esperados.'
+          }
+  apple:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - name: Ler macOS e inicializar um iPhone no Simulador
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          [[ "$(sw_vers -productVersion)" == 15.* ]]
+          xcodebuild -version
+          selected="$(xcrun simctl list devices available -j | jq -r '
+            [.devices | to_entries[] | select(.key | contains(".SimRuntime.iOS-")) |
+            .key as $runtime | .value[] | select(.name | startswith("iPhone")) |
+            {runtime:$runtime, id:.udid, name:.name}] | last // empty |
+            [.id,.name,.runtime] | @tsv')"
+          [[ -n "$selected" ]] || { echo 'Nenhum iPhone com runtime iOS disponível.'; exit 1; }
+          IFS=$'\t' read -r id name runtime <<< "$selected"
+          printf 'Dispositivo simulado: %s (%s)\n' "$name" "$runtime"
+          trap 'xcrun simctl shutdown "$id" >/dev/null 2>&1 || true' EXIT
+          xcrun simctl boot "$id"
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl list devices -j | jq -e --arg id "$id" '
+            any(.devices[][]; .udid == $id and .state == "Booted")'
+  android:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Inicializar Android 15 e verificar a versão no convidado
+        shell: bash
+        run: |
+          set -euo pipefail
+          image='system-images;android-35;default;x86_64'
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK ausente}}"
+          emulator="$sdk/emulator/emulator"
+          adb="$sdk/platform-tools/adb"
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            [[ -c /dev/kvm ]] || { echo 'KVM não está disponível neste runner.'; exit 1; }
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          sdkmanager --install 'emulator' 'platform-tools' "$image"
+          "$emulator" -accel-check
+          printf 'no\n' | avdmanager create avd --name lab_android_35 --package "$image"
+          log="$(mktemp)"
+          "$emulator" -avd lab_android_35 -port 5554 -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -accel on >"$log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -f "$log"' EXIT
+          for attempt in {1..72}; do
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            boot="$(timeout 5s "$adb" -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [[ "$boot" == 1 ]]; then
+              version="$("$adb" -s emulator-5554 shell getprop ro.build.version.release | tr -d '\r')"
+              api="$("$adb" -s emulator-5554 shell getprop ro.build.version.sdk | tr -d '\r')"
+              printf 'Android inicializado: versão %s, API %s\n' "$version" "$api"
+              [[ "$version" == 15 && "$api" == 35 ]]
+              exit
+            fi
+            sleep 5
+          done
+          echo 'O emulador encerrou ou não terminou de iniciar dentro do prazo.'
+          grep -Ei 'error|warning|fatal|kvm' "$log" | tail -n 20 || true
+          exit 1
