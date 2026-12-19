@@ -60,6 +60,15 @@ jobs:
             sudo chgrp "$(id -gn)" /dev/kvm
             sudo chmod g+rw /dev/kvm
           fi
+          shopt -s nullglob
+          tools=()
+          for manager in "$sdk"/cmdline-tools/*/bin/sdkmanager; do
+            if [[ -x "$manager" && -x "$(dirname "$manager")/avdmanager" ]]; then
+              tools+=("$(dirname "$manager")")
+            fi
+          done
+          [[ ${#tools[@]} -gt 0 ]] || { echo 'Ferramentas de linha de comando do Android SDK ausentes.'; exit 1; }
+          export PATH="${tools[0]}:$PATH"
           sdkmanager --install 'emulator' 'platform-tools' "$image"
           "$emulator" -accel-check
           printf 'no\n' | avdmanager create avd --name lab_android_35 --package "$image"
