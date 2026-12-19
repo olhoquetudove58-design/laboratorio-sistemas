@@ -1,0 +1,95 @@
+name: Laboratório de rede isolada
+on: workflow_dispatch
+permissions: {}
+jobs:
+  rede:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Criar topologia e validar roteamento e política do firewall
+        shell: bash
+        run: |
+          sudo -n bash <<'LAB'
+          set -euo pipefail
+          for bin in ip bridge nft python3 curl ping; do command -v "$bin" >/dev/null; done
+          created=()
+          dir="$(mktemp -d)"
+          cleanup() {
+            for ns in "${created[@]}"; do
+              for pid in $(ip netns pids "$ns"); do kill "$pid" 2>/dev/null || true; done
+              ip netns del "$ns" || true
+            done
+            rm -rf -- "$dir"
+          }
+          trap cleanup EXIT
+          for ns in sflab-cli sflab-rel sflab-srv sflab-rtr sflab-sw; do
+            ip netns add "$ns"
+            created+=("$ns")
+            ip -n "$ns" link set lo up
+          done
+          for sw in lan dmz; do
+            ip -n sflab-sw link add "$sw" type bridge
+            ip -n sflab-sw link set "$sw" up
+          done
+          cable() {
+            local ns="$1" dev="$2" swport="$3" sw="$4"
+            ip link add "$dev" netns "$ns" type veth peer name "$swport" netns sflab-sw
+            ip -n "$ns" link set "$dev" up
+            ip -n sflab-sw link set "$swport" master "$sw"
+            ip -n sflab-sw link set "$swport" up
+          }
+          cable sflab-cli eth0 lcli lan
+          cable sflab-rel eth0 lrel lan
+          cable sflab-rtr rl lrt lan
+          cable sflab-rtr rd drt dmz
+          cable sflab-srv eth0 dsrv dmz
+          ip -n sflab-cli address add 192.0.2.10/24 dev eth0
+          ip -n sflab-rel address add 192.0.2.11/24 dev eth0
+          ip -n sflab-rtr address add 192.0.2.1/24 dev rl
+          ip -n sflab-rtr address add 198.51.100.1/24 dev rd
+          ip -n sflab-srv address add 198.51.100.10/24 dev eth0
+          ip -n sflab-cli route add 198.51.100.0/24 via 192.0.2.1
+          ip -n sflab-srv route add 192.0.2.0/24 via 198.51.100.1
+          ip netns exec sflab-rtr sysctl -qw net.ipv4.ip_forward=1
+          for ns in "${created[@]}"; do
+            test -z "$(ip -n "$ns" -4 route show default)"
+            test -z "$(ip -n "$ns" -6 route show default)"
+          done
+          echo 'OK: cinco nós isolados e sem rota padrão.'
+          ip netns exec sflab-cli ping -c 1 -W 2 192.0.2.11
+          echo 'OK: conexão entre dois clientes no switch LAN.'
+          ip netns exec sflab-sw bridge link show
+          printf 'laboratorio-rede-ok\n' > "$dir/index.html"
+          for port in 8080 8081; do
+            ip netns exec sflab-srv python3 -m http.server "$port" --bind 198.51.100.10 --directory "$dir" >"$dir/$port.log" 2>&1 &
+          done
+          http() {
+            ip netns exec "$1" curl -fsS --noproxy '*' --connect-timeout 2 --max-time 3 "http://198.51.100.10:$2/"
+          }
+          for port in 8080 8081; do
+            for attempt in 1 2 3 4 5; do
+              if http sflab-srv "$port" 2>/dev/null | grep -Fxq laboratorio-rede-ok; then break; fi
+              sleep 1
+            done
+            test "$(http sflab-srv "$port")" = laboratorio-rede-ok
+            test "$(http sflab-cli "$port")" = laboratorio-rede-ok
+          done
+          echo 'OK: as duas portas responderam via roteador antes da política.'
+          ip netns exec sflab-rtr nft -f - <<'NFT'
+          table ip lab {
+            chain forward {
+              type filter hook forward priority 0; policy drop;
+              ct state established,related accept
+              iifname "rl" oifname "rd" ip saddr 192.0.2.10 ip daddr 198.51.100.10 tcp dport 8080 counter accept
+              iifname "rl" oifname "rd" ip saddr 192.0.2.10 ip daddr 198.51.100.10 tcp dport 8081 counter reject with tcp reset
+            }
+          }
+          NFT
+          test "$(http sflab-cli 8080)" = laboratorio-rede-ok
+          if http sflab-cli 8081; then echo 'Falha: porta 8081 passou pelo firewall.'; exit 1; fi
+          test "$(http sflab-srv 8081)" = laboratorio-rede-ok
+          ip netns exec sflab-rtr nft list chain ip lab forward | tee "$dir/contadores"
+          grep -Eq 'tcp dport 8081 counter packets [1-9][0-9]*' "$dir/contadores"
+          echo 'OK: firewall permitiu 8080, recusou 8081 e o servidor continuou ativo nas duas portas.'
+          LAB
